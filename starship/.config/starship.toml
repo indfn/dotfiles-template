@@ -1,0 +1,2 @@
+# first node/python run after login can exceed the 500ms default while its binary loads from disk
+command_timeout = 2000

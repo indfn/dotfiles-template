@@ -1,0 +1,110 @@
+{
+  "$schema": "https://docs.anthropic.com/en/docs/claude-code/settings",
+  "model": "opus",
+  "modelPicker": {
+    "options": [
+      {
+        "model": "fable",
+        "label": "Fable 5.1",
+        "description": "Hardest reasoning, long-horizon agentic work"
+      },
+      {
+        "model": "opus",
+        "label": "Opus 5",
+        "description": "Complex agentic coding, enterprise"
+      },
+      {
+        "model": "sonnet",
+        "label": "Sonnet 5",
+        "description": "Daily coding, best speed + intelligence"
+      },
+      {
+        "model": "haiku",
+        "label": "Haiku 4.5",
+        "description": "Fastest, near-frontier intelligence"
+      },
+      {
+        "model": "opus[1m]",
+        "label": "Opus 5 (1M context)",
+        "description": "Opus with 1M token context window"
+      },
+      {
+        "model": "sonnet[1m]",
+        "label": "Sonnet 5 (1M context)",
+        "description": "Sonnet with 1M token context window"
+      },
+      {
+        "model": "best",
+        "label": "Best available",
+        "description": "Fable 5.1 if accessible, otherwise Opus 5"
+      },
+      {
+        "model": "claude-opus-4-8",
+        "label": "Opus 4.8 (legacy)",
+        "description": "Previous generation Opus"
+      },
+      {
+        "model": "claude-sonnet-4-6",
+        "label": "Sonnet 4.6 (legacy)",
+        "description": "Previous generation Sonnet"
+      }
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.local/bin/agent-verify\" --claude-stop",
+            "timeout": 620
+          }
+        ]
+      }
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "bash \"$HOME/.claude/statusline-command.sh\""
+  },
+  "enabledPlugins": {
+    "context-mode@context-mode": true,
+    "matematic-humanizer@anthropic-plugin-directory": true,
+    "watermarks-remover@watermarks-remover": true
+  },
+  "extraKnownMarketplaces": {
+    "context-mode": {
+      "source": {
+        "source": "github",
+        "repo": "mksglu/context-mode"
+      }
+    },
+    "watermarks-remover": {
+      "source": {
+        "source": "github",
+        "repo": "guillaumemeyer/watermarks-remover"
+      }
+    }
+  },
+  "modelSettings": {
+    "claude-sonnet-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-opus-5-5": {
+      "autoCompactWindow": "auto"
+    }
+  },
+  "skipDangerousModePermissionPrompt": true,
+  "theme": "auto",
+  "autoMode": {
+    "soft_deny": [
+      "$defaults",
+      "Bash(git push --force*:*)",
+      "Bash(npm run lint:*)"
+    ]
+  },
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  }
+}

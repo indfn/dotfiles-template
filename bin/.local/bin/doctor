@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Health check: tools present, links intact, no secrets in the repo.
+D=~/dotfiles; bad=0
+ok() { printf '  ok   %s\n' "$1"; }
+no() { printf '  FAIL %s\n' "$1"; bad=1; }
+echo "tools:"
+for t in mise nvim hc herdr-app stow fzf fdfind batcat eza zoxide starship lazygit rg claude opencode node uv go; do
+  command -v $t >/dev/null && ok $t || no "$t missing"
+done
+echo "links:"
+while IFS= read -r f; do
+  t=~/${f#$D/*/}
+  grep -qxF "${t#$HOME/}" ~/.config/host/own 2>/dev/null && { ok "${t/#$HOME/~} (host-owned, see ~/.config/host/own)"; continue; }
+  [ "$(readlink -f "$t")" = "$(readlink -f "$f")" ] && ok "${t/#$HOME/~}" || no "${t/#$HOME/~} is not linked to the repo (an app may have overwritten it: diff, copy back, restow)"
+done < <(for p in $(sed -n 's/^stow: //p' $D/packages.txt); do find $D/$p -mindepth 1 \( -type f -o -type l \) -not -path '*/.agents/skills/*'; done)
+for s in ~/.agents/skills/*/; do [ -e ~/.claude/skills/$(basename $s) ] || { no "skill $(basename $s) not linked into ~/.claude/skills (run scripts/link-skills.sh)"; break; }; done
+[ -d ~/.config/host ] && ok "host layer: $(readlink ~/.config/host)" || no "~/.config/host missing (ln -sfn ~/dotfiles/hosts/$(hostname) ~/.config/host)"
+echo "secrets:"
+[ -f ~/.secrets.env ] && [ "$(stat -c %a ~/.secrets.env)" = 600 ] && ok "~/.secrets.env is 600" || no "~/.secrets.env missing or not chmod 600"
+git -C $D grep -nIE 'AIza[0-9A-Za-z_-]{20}|sk-[A-Za-z0-9]{20}|ctx7sk-|21st_sk_|Bearer [A-Za-z0-9_-]{20}' -- . ':!bin/.local/bin/doctor' && no "possible secret tracked in repo" || ok "no secrets tracked"
+echo "agents:"
+bad_mcp=$(claude mcp list 2>/dev/null | grep '✘' | grep -vE '^(word|powerpoint):' | cut -d: -f1)  # word/powerpoint live in the WinApps VM
+[ -n "$bad_mcp" ] && no "Claude MCP failed: $bad_mcp" || ok "claude MCPs (word/powerpoint not checked)"
+exit $bad

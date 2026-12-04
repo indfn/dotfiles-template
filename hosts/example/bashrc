@@ -1,0 +1,2 @@
+# Per-machine interactive extras (Linux): aliases and functions only this machine needs, e.g.:
+# alias box='ssh my-other-machine'

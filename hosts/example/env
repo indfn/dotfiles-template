@@ -1,0 +1,3 @@
+# Per-machine environment (Linux): sourced by ~/.bashrc for every shell (also non-interactive) and by
+# ~/.profile. Put machine-only PATH entries or variables here, e.g.:
+# export CHROME_EXECUTABLE=/usr/bin/chromium

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Run a repo's own check (.agents/verify) when the working tree changed since the last pass.
+# Shared by Claude Code (Stop hook, --claude-stop) and opencode (plugin, plain mode).
+#   agent-verify [dir]     exit 0: no check, nothing changed, or passed. exit 1: failed (tail of output on stdout)
+#   agent-verify --claude-stop   reads the Stop hook JSON on stdin; blocks the stop once per failure
+set -uo pipefail
+
+check() { # $1 = dir
+  local root tree pass out rc tmpidx
+  root=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 0
+  [ -x "$root/.agents/verify" ] || return 0
+  [ -n "$(git -C "$root" status --porcelain)" ] || return 0
+  # Snapshot of the whole working tree (untracked included) via a throwaway index, so the real index is untouched.
+  tmpidx=$(mktemp); cp "$(git -C "$root" rev-parse --path-format=absolute --git-path index)" "$tmpidx" 2>/dev/null
+  tree=$(GIT_INDEX_FILE=$tmpidx git -C "$root" add -A 2>/dev/null && GIT_INDEX_FILE=$tmpidx git -C "$root" write-tree); rm -f "$tmpidx"
+  pass=$(git -C "$root" rev-parse --path-format=absolute --git-path agent-verify-pass)
+  [ -n "$tree" ] && [ "$(cat "$pass" 2>/dev/null)" = "$tree" ] && return 0
+  out=$(cd "$root" && timeout 600 ./.agents/verify 2>&1); rc=$?
+  if [ $rc -eq 0 ]; then echo "$tree" > "$pass"; return 0; fi
+  [ $rc -eq 124 ] && out+=$'\n(timed out after 600s)'
+  printf '.agents/verify failed (exit %s) in %s:\n%s\n' "$rc" "$root" "$(tail -n 60 <<<"$out")"
+  return 1
+}
+
+if [ "${1:-}" = --claude-stop ]; then
+  in=$(cat)
+  dir=$(jq -r '.cwd // empty' <<<"$in"); [ -n "$dir" ] || dir=$PWD
+  active=$(jq -r '.stop_hook_active // false' <<<"$in")
+  msg=$(check "$dir") && exit 0
+  if [ "$active" = true ]; then # already blocked once this cycle: let it stop, but make the failure visible
+    jq -n --arg m "$msg" '{systemMessage: ("agent-verify still failing; the agent must report this:\n" + $m)}'
+    exit 0
+  fi
+  printf '%s\nFix these before finishing, then re-run ./.agents/verify. If a failure is unrelated to your change, say so explicitly in your reply.\n' "$msg" >&2
+  exit 2
+fi
+
+check "${1:-$PWD}"

@@ -1,0 +1,5 @@
+# never track secrets or machine state
+.secrets.env
+*.env
+.claude.json
+**/node_modules/

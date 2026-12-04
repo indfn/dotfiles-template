@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Google Workspace MCP (taylorwilsdon/google_workspace_mcp: Gmail, Drive, Docs, Sheets; core tools) for Claude Code and opencode.
+# Needs GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET (a Desktop OAuth client with
+# the Gmail, Drive, Docs and Sheets APIs enabled) in ~/.secrets.env. Tokens go to ~/.google_workspace_mcp.
+# First sign-in on a headless box: the auth link redirects to localhost:$WORKSPACE_MCP_PORT,
+# so open it on a laptop with `ssh -L 8765:localhost:8765 <this box>` running.
+set -a; . ~/.secrets.env; set +a
+export WORKSPACE_MCP_PORT=8765 OAUTHLIB_INSECURE_TRANSPORT=1
+exec workspace-mcp --single-user --permissions gmail:send drive:full docs:full sheets:full --tool-tier core "$@"

@@ -1,0 +1,8 @@
+# stow packages linked into $HOME
+stow: bash git mise starship nvim claude opencode agents bin
+# apt (needs sudo)
+apt: stow fzf fd-find bat eza zoxide starship lazygit git-delta ripgrep
+# user-level, installed by bootstrap.sh without sudo
+npm: @vtsls/language-server bash-language-server tree-sitter-cli uipro-cli wscat
+uv: basedpyright ruff workspace-mcp
+go: golang.org/x/tools/gopls@latest

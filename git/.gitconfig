@@ -1,0 +1,8 @@
+[include]
+	path = ~/.gitconfig.local  # your name and email: git config --file ~/.gitconfig.local user.name "You"
+[credential "https://github.com"]
+	helper = 
+	helper = !gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !gh auth git-credential
