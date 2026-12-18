@@ -19,8 +19,14 @@ if [ ! -x ~/.local/bin/nvim ]; then # apt's Neovim lags; use the latest release 
   sed "s#^\(Try\)\?Exec=nvim#\1Exec=$HOME/.local/bin/nvim#" $N/share/applications/nvim.desktop > ~/.local/share/applications/nvim.desktop
   for m in text/plain text/markdown application/json application/x-shellscript text/x-python application/x-yaml; do xdg-mime default nvim.desktop $m; done
 fi
+if [ ! -x ~/.local/opt/google-cloud-sdk/bin/gcloud ]; then # for gcx (gcp/README.md); then: gcloud auth login
+  mkdir -p ~/.local/opt && curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz | tar xz -C ~/.local/opt
+  ln -sf ~/.local/opt/google-cloud-sdk/bin/gcloud ~/.local/bin/gcloud
+fi
 command -v hc >/dev/null || curl -fsSL https://releases.herdr.dev/app/install.sh | sh  # Herdr app + herdr-core (checksum-verified, user-level)
 [ -d "hosts/$(hostname)" ] || cp -r hosts/example "hosts/$(hostname)"  # a new machine starts from the example; edit it after
+[ -e ~/.config/herdr-app/layouts/herdr-glass.json ] || { mkdir -p ~/.config/herdr-app && scripts/herdr-glass.sh; }  # base of the Konsole Glass layout
+scripts/konsole-glass.sh
 ln -sfn "$PWD/hosts/$(hostname)" ~/.config/host  # per-machine env/bashrc/claude.md (hosts/<hostname>)
 stow -t ~ $(list stow)
 scripts/link-skills.sh

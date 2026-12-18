@@ -18,10 +18,11 @@ Fork it, clone it to `~/dotfiles`, run one script, then make it yours.
 | `nvim/` | Neovim: fzf-lua, LSP, treesitter | `~/.config/nvim` |
 | `claude/` | Claude Code: global `CLAUDE.md`, settings, two agents, status line | `~/.claude` |
 | `opencode/` | opencode config and a plugin that runs the verify hook | `~/.config/opencode` |
-| `agents/` | skills shared by Claude Code and opencode (pstack principles, `poteto-mode`, herdr, …) | `~/.agents`, one link per skill in `~/.claude/skills` |
-| `bin/` | `doctor` (health check), `up` (update everything), `agent-verify`, `gmail-mcp` | `~/.local/bin` |
+| `agents/` | skills shared by Claude Code and opencode (pstack principles, `poteto-mode`, herdr, gcx, frontend design, …) | `~/.agents`, one link per skill in `~/.claude/skills` |
+| `bin/` | `doctor` (health check), `up` (update everything), `agent-verify`, `gmail-mcp`, `gcx` (cloud VMs) | `~/.local/bin` |
+| `gcp/` | `gcx` docs and the scripts that bake its VM images | – |
 | `hosts/<name>/` | one folder per machine, made from `hosts/example` on first setup | `~/.config/host` |
-| `scripts/` | Windows setup, skill linking, pstack sync | – |
+| `scripts/` | Windows setup, skill linking, pstack sync, Herdr Glass / Konsole Glass install | – |
 
 **Per machine.** `hosts/<name>` is named after the machine (`hostname` on Linux, `$env:COMPUTERNAME` on
 Windows). The setup scripts copy `hosts/example` there the first time. In it:
@@ -49,7 +50,8 @@ git clone https://github.com/<you>/dotfiles ~/dotfiles && cd ~/dotfiles
 ```
 
 It installs the apt packages in `packages.txt` (asks for sudo), mise and its tools, the npm/uv/go tools,
-the latest Neovim and Herdr, makes your host folder, stows every package into `~`, and links the skills.
+the latest Neovim, the gcloud CLI and Herdr with the Konsole Glass layout, makes your host folder, stows
+every package into `~`, and links the skills.
 Then:
 
 ```sh
@@ -61,8 +63,8 @@ $EDITOR hosts/$(hostname)/claude.md                  # describe the machine
 doctor                                               # tools, links, secrets
 ```
 
-Later, `up` updates apt, mise, npm, uv, Claude Code, its plugins, opencode, Herdr and Neovim plugins,
-then runs `doctor`.
+Later, `up` pulls the dotfiles repo and re-stows it (changes from your other machines), updates apt, mise,
+npm, uv, Claude Code, its plugins, opencode, Herdr, Konsole Glass and Neovim plugins, then runs `doctor`.
 
 ## Windows 11
 
@@ -119,11 +121,28 @@ The config uses the same skills and verify hook, plus these MCP servers. Each ne
 ## Herdr
 
 `bootstrap.sh` installs Herdr on Linux; on Windows use the installer from [herdr.dev](https://herdr.dev).
-For the Konsole Glass look (Konsole colours on glass panels, shader backgrounds, Inbox/PRs/Todo panels),
-install [herdr-konsole-glass](https://github.com/indfn/herdr-konsole-glass): open Herdr once, then run
-its `scripts/install.sh` or `scripts\install.ps1`. It expects
+On Linux it also sets up the Konsole Glass look (Konsole colours on glass panels, shader backgrounds,
+Inbox/PRs/Todo panels): `scripts/herdr-glass.sh` installs [Herdr Glass](https://github.com/noah4520/herdr-glass)
+at a reviewed commit, then `scripts/konsole-glass.sh` clones
+[herdr-konsole-glass](https://github.com/indfn/herdr-konsole-glass) and links its files into Herdr's config, so
+`up` (a `git pull`) is the whole update. Restart Herdr to see it. On Windows, run that repo's
+`scripts\install.ps1` after opening Herdr once. It expects
 [FiraCode Nerd Font](https://github.com/ryanoasis/nerd-fonts/releases/latest) and
 [Geist](https://github.com/vercel/geist-font/releases/latest).
+
+## Cloud machines (optional)
+
+`gcx` runs a heavy job (a full test suite, a Windows build) on a short-lived Google Cloud VM: it creates the VM,
+uploads your checkout, runs the command, fetches results and deletes the VM. Every VM has a TTL that Google
+enforces, so nothing is left running.
+
+```sh
+gcloud auth login && gcloud config set project <your-project-id>
+gcx run linux --src . --ttl 1h -- 'npm ci && npm test'
+gcx run linux --src . --shards 8 -- 'npm ci && npx vitest run --shard=$((GCX_SHARD + 1))/$GCX_SHARDS'
+```
+
+Agents learn it from the `gcx` skill. Profiles, images, costs and rules: [`gcp/README.md`](gcp/README.md).
 
 ## Several machines
 
@@ -151,3 +170,8 @@ connecting Windows boxes:
 
 The `principle-*`, `poteto-mode` and related skills are Lauren Tan's pstack (MIT,
 `agents/.agents/skills/PSTACK-LICENSE`), vendored and adapted by `scripts/sync-pstack.sh`.
+
+`design-taste-frontend`, `high-end-visual-design`, `minimalist-ui` and `redesign-existing-projects` come from
+Leonxlnx's [taste-skill](https://github.com/Leonxlnx/taste-skill) and
+[taste-skill-classics](https://github.com/Leonxlnx/taste-skill-classics) (MIT,
+`agents/.agents/skills/TASTE-SKILL-LICENSE`).

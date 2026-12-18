@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# gcx: short-lived Google Cloud machines for coding agents. Every VM carries a hard TTL that
+# Google enforces (it is deleted even if this machine dies) and the label owner=<hostname>; gcx never
+# touches a VM without that label. Docs and rules: gcp/README.md in the dotfiles repo.
+set -euo pipefail
+
+PROJECT=${GCX_PROJECT:-$(gcloud config get project 2>/dev/null)}
+REGION=${GCX_REGION:-asia-southeast1}
+ZONES=${GCX_ZONES:-asia-southeast1-b asia-southeast1-a asia-southeast1-c}
+MAX_VMS=${GCX_MAX_VMS:-0}   # 0 = no cap (Google quota still applies)
+MAX_CPUS=${GCX_MAX_CPUS:-0}
+MAX_TTL_MIN=720
+KEY=~/.ssh/gcx_ed25519
+STATE=~/.cache/gcx
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)
+export PATH="$(dirname "$(readlink -f "$0")"):$PATH" # helpers next to gcx, for --env-cmd
+OWNER=${GCX_OWNER:-$(hostname | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' -)}
+OWN="labels.owner=$OWNER AND labels.gcx=1"
+[ -n "$PROJECT" ] || { echo "gcx: no project: gcloud config set project <id> (or GCX_PROJECT)" >&2; exit 2; }
+mkdir -p "$STATE/vm" "$STATE/known_hosts"
+
+G() { gcloud --project "$PROJECT" --quiet --verbosity=error "$@"; }
+die() { echo "gcx: $*" >&2; exit 2; }
+log() { echo "gcx: $*" >&2; }
+
+usage() {
+  cat <<'EOF'
+gcx run PROFILE [opts] [--src DIR] [--get PATH]... [--out DIR] [--keep] [--env K=V] [--env-cmd K=CMD] [--shards N] -- CMD
+                       one job: create, upload DIR, run CMD there, fetch PATHs, delete. Exit code = CMD's.
+                       --env-cmd runs CMD on this machine just before the job (e.g. short-lived signed URLs)
+                       --shards N: N VMs at once, each gets GCX_SHARD (0..N-1) and GCX_SHARDS
+gcx up PROFILE [opts]  create a VM and wait for ssh; prints its name
+    opts: --ttl 2h (max 12h; Google deletes the VM then)  --job NAME  --std (not spot)
+gcx push NAME DIR      upload DIR's git files (tracked + untracked, not ignored) to ~/src (C:\src)
+gcx sh NAME [CMD]      run CMD in ~/src (bash; PowerShell on Windows), or open a shell
+gcx get NAME PATH... [--out DIR]   fetch paths (relative to src) into DIR (default ~/.cache/gcx/out/NAME)
+gcx ls | gcx rm NAME...|--all | gcx cost | gcx profiles
+gcx image linux|windows   bake the warm image for that OS (~15 min linux, ~60 min windows)
+EOF
+}
+
+# --- profiles: machine type, OS, disk GB -------------------------------------------------------
+profile() {
+  case $1 in
+    small)      M=n2d-standard-4   OS=linux   DISK=50 ;;
+    linux)      M=n2d-standard-16  OS=linux   DISK=100 ;;
+    linux-32)   M=n2d-standard-32  OS=linux   DISK=150 ;;
+    big-ram)    M=n2d-highmem-16   OS=linux   DISK=100 ;;
+    windows)    M=n2d-standard-16  OS=windows DISK=200 ;;
+    windows-32) M=n2d-standard-32  OS=windows DISK=200 ;;
+    *) die "unknown profile '$1' (see: gcx profiles)" ;;
+  esac
+}
+PROFILES="small linux linux-32 big-ram windows windows-32"
+
+# USD/hour in Singapore (Cloud Billing catalog, 2026-12): vCPU + GB RAM (N2D, or C2D when N2D quota is full),
+# spot or standard, Windows Server license per vCPU, pd-balanced per GB.
+price() { # machine os spot(1/0) disk_gb
+  local cpus=${1##*-} gb_per
+  case $1 in *highmem*) gb_per=8 ;; *) gb_per=4 ;; esac
+  awk -v c="$cpus" -v g="$((cpus * gb_per))" -v w="$([ "$2" = windows ] && echo 1 || echo 0)" -v s="$3" -v d="$4" -v m="$1" 'BEGIN {
+    cpu = s ? 0.00792 : 0.03393; ram = s ? 0.00106 : 0.00455
+    if (m ~ /^c2d/) { cpu = s ? 0.02188 : 0.03647; ram = s ? 0.00293 : 0.00488 }
+    printf "%.2f", c*cpu + g*ram + w*c*0.046 + d*0.11/730 }'
+}
+
+cmd_profiles() {
+  printf '%-11s %-16s %-8s %6s %10s %10s\n' PROFILE MACHINE OS DISK 'SPOT $/h' 'STD $/h'
+  for p in $PROFILES; do
+    profile "$p"
+    printf '%-11s %-16s %-8s %5sG %10s %10s\n' "$p" "$M" "$OS" "$DISK" "$(price $M $OS 1 $DISK)" "$(price $M $OS 0 $DISK)"
+  done
+}
+
+ttl_minutes() {
+  local t=$1 m
+  case $t in *h) m=$((${t%h} * 60)) ;; *m) m=${t%m} ;; *) die "--ttl takes e.g. 90m or 2h" ;; esac
+  [ "$m" -ge 10 ] && [ "$m" -le $MAX_TTL_MIN ] || die "--ttl must be between 10m and 12h"
+  echo "$m"
+}
+
+image_flags() {
+  if [ -z "${GCX_BASE:-}" ] && G compute images describe-from-family "gcx-$OS" --format='value(name)' >/dev/null 2>&1; then
+    echo "--image-family=gcx-$OS --image-project=$PROJECT"
+  elif [ "$OS" = linux ]; then
+    log "no gcx-linux image yet: using plain Ubuntu (run: gcx image linux)"
+    echo "--image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud"
+  else
+    log "no gcx-windows image yet: using plain Windows Server 2022 (run: gcx image windows)"
+    echo "--image-family=windows-2022 --image-project=windows-cloud"
+  fi
+}
+
+# --- ssh ---------------------------------------------------------------------------------------
+vm() { # NAME -> sets IP ZONE VOS, from cache or gcloud
+  local f=$STATE/vm/$1
+  if [ ! -s "$f" ]; then
+    G compute instances list --filter="name=$1 AND $OWN" \
+      --format='value(networkInterfaces[0].accessConfigs[0].natIP,zone.basename(),labels.os)' > "$f"
+  fi
+  read -r IP ZONE VOS < "$f" || true
+  [ -n "${IP:-}" ] || { rm -f "$f"; die "$1: no such gcx VM (or no IP yet)"; }
+}
+
+sshv() { # NAME [ssh args...]
+  local n=$1; shift; vm "$n"
+  ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$STATE/known_hosts/$n" \
+    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+    -o ControlMaster=auto -o ControlPath="$STATE/cm-%C" -o ControlPersist=120 \
+    "gcx@$IP" "$@"
+}
+
+put() { # NAME LOCAL REMOTE(relative to the home dir): over ssh stdin, since Windows' sshd has no scp/sftp
+  vm "$1"
+  if [ "$VOS" = windows ]; then
+    sshv "$1" "powershell -NoProfile -Command \"\$i=[Console]::OpenStandardInput(); \$o=[IO.File]::Create(\$HOME+'\\$3'); \$i.CopyTo(\$o); \$o.Close()\"" < "$2"
+  else
+    sshv "$1" "cat > ~/$3" < "$2"
+  fi
+}
+
+ENVS=() # K=V pairs for the next remote(), from --env / --env-cmd
+remote() { # NAME CMD : run CMD in the src dir, in bash (linux) or PowerShell (windows).
+  # The job goes up as a script file (no command-line length limit, env values stay out of process lists)
+  # and deletes itself when it starts.
+  local n=$1 c=$2 kv f; vm "$n"
+  f=$(mktemp "$STATE/job.XXXXXX"); chmod 600 "$f"
+  if [ "$VOS" = windows ]; then
+    { echo "Remove-Item \$PSCommandPath; \$ProgressPreference = 'SilentlyContinue'"
+      for kv in "${ENVS[@]}"; do v=${kv#*=}; printf "\$env:%s = '%s'\n" "${kv%%=*}" "${v//\'/\'\'}"; done
+      echo 'if (Test-Path C:\src) { Set-Location C:\src }'
+      printf '& {\n%s\n}\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n' "$c"; } > "$f"
+    put "$n" "$f" gcx-job.ps1
+    rm -f "$f"
+    sshv "$n" 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File gcx-job.ps1'
+  else
+    { echo 'rm -f ~/.gcx-job.sh; set -o pipefail; cd ~/src 2>/dev/null || cd'
+      for kv in "${ENVS[@]}"; do printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"; done
+      printf '%s\n' "$c"; } > "$f"
+    put "$n" "$f" .gcx-job.sh
+    rm -f "$f"
+    sshv "$n" 'bash -l ~/.gcx-job.sh'
+  fi
+}
+
+wait_ssh() {
+  local n=$1 limit=$2 t=0; vm "$n"
+  while ! sshv "$n" "echo ok" >/dev/null 2>&1; do
+    t=$((t + 5)); [ $t -lt "$limit" ] || die "$n: ssh not up after ${limit}s (gcx rm $n)"
+    sleep 5
+  done
+}
+
+ensure_key() {
+  [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C gcx -f "$KEY"
+  printf 'gcx:%s\n' "$(cat "$KEY.pub")" > "$STATE/ssh-keys"
+}
+
+# --- commands ----------------------------------------------------------------------------------
+cmd_up() {
+  [ $# -ge 1 ] || die "usage: gcx up PROFILE [--ttl 2h] [--job NAME] [--std]"
+  local prof=$1 ttl=2h job=job spot=1; shift; profile "$prof"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --ttl) ttl=$2; shift 2 ;;
+      --job) job=$2; shift 2 ;;
+      --std) spot=; shift ;;
+      *) die "up: unknown option $1" ;;
+    esac
+  done
+  local min; min=$(ttl_minutes "$ttl")
+  job=$(tr -c 'a-z0-9-\n' - <<<"${job,,}" | cut -c1-30)
+  local name="gcx-$job-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  local expires=$(($(date +%s) + min * 60)) cpus=${M##*-}
+  ensure_key
+  local images; images=$(image_flags)
+
+  exec 9>"$STATE/up.lock"; flock 9
+  local have; have=$(G compute instances list --filter="$OWN" --format='value(machineType.basename())')
+  local nvm ncpu; nvm=$(grep -c . <<<"$have" || true)
+  ncpu=$(awk -F- '{s+=$NF} END {print s+0}' <<<"$have")
+  [ "$MAX_VMS" -eq 0 ] || [ "$nvm" -lt "$MAX_VMS" ] || die "cap: $nvm gcx VMs already running (max $MAX_VMS). gcx ls / gcx rm"
+  [ "$MAX_CPUS" -eq 0 ] || [ $((ncpu + cpus)) -le "$MAX_CPUS" ] || die "cap: $ncpu vCPUs in use, +$cpus > $MAX_CPUS. gcx ls / gcx rm"
+
+  local z err meta="enable-oslogin=FALSE,block-project-ssh-keys=TRUE"
+  # Windows images ship without an ssh server: the guest agent's package installs it at first boot
+  [ "$OS" = windows ] && meta+=",enable-windows-ssh=TRUE,sysprep-specialize-script-cmd=googet -noconfirm=true install google-compute-engine-ssh"
+  # shellcheck disable=SC2086
+  create_vm() { G compute instances create "$name" --zone "$z" --machine-type "$M" $images \
+      --boot-disk-size "${DISK}GB" --boot-disk-type pd-balanced \
+      --no-service-account --no-scopes \
+      --labels "owner=$OWNER,gcx=1,profile=$prof,os=$OS,job=$job,expires=$expires" \
+      --metadata "$meta" --metadata-from-file "ssh-keys=$STATE/ssh-keys" \
+      --max-run-duration "${min}m" --instance-termination-action DELETE \
+      ${spot:+--provisioning-model SPOT} --async 2>&1; }
+  for z in $ZONES; do
+    if err=$(create_vm); then break; fi
+    if grep -q "Quota 'N2D_CPUS' exceeded" <<<"$err" && [[ $M == n2d-* ]]; then
+      M=c2d-${M#n2d-}; log "N2D vCPU quota full: using $M (C2D quota) instead"
+      if err=$(create_vm); then break; fi
+    fi
+    grep -qiE 'exhausted|stockout|unavailable|does not have enough resources' <<<"$err" || die "create failed: $err"
+    log "$z has no ${spot:+spot }$M right now, trying the next zone"; z=
+  done
+  [ -n "$z" ] || die "no zone in $REGION has $M free now; try --std or another profile"
+  flock -u 9
+  # shellcheck disable=SC2064
+  trap "gcx_cleanup $name" EXIT # until ssh answers, a failed or interrupted up deletes its VM
+  echo "$(date +%s) $name $prof $(price $M $OS ${spot:-0} $DISK) $expires" >> "$STATE/ledger"
+
+  local ip= t=0
+  while [ -z "$ip" ]; do
+    sleep 3; t=$((t + 3)); [ $t -lt 180 ] || die "$name: no IP after 180s"
+    ip=$(G compute instances describe "$name" --zone "$z" \
+      --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)
+  done
+  echo "$ip $z $OS" > "$STATE/vm/$name"
+  log "$name ($prof, $M${spot:+ spot}, \$$(price $M $OS ${spot:-0} $DISK)/h, deleted by Google at $(date -d @"$expires" +%H:%M)) waiting for ssh"
+  wait_ssh "$name" "$([ "$OS" = windows ] && echo 900 || echo 300)"
+  trap - EXIT
+  echo "$name"
+}
+
+cmd_push() {
+  [ $# -eq 2 ] || die "usage: gcx push NAME DIR"
+  local n=$1 dir=$2; vm "$n"
+  git -C "$dir" rev-parse --show-toplevel >/dev/null 2>&1 || die "$dir is not a git checkout"
+  local gz; gz=$(command -v pigz || echo gzip)
+  (cd "$dir" && git ls-files -co --exclude-standard -z | tar --null -T - --ignore-failed-read -cf - 2>/dev/null) | $gz -1 |
+    if [ "$VOS" = windows ]; then
+      sshv "$n" '(if exist C:\src rmdir /s /q C:\src) & mkdir C:\src && tar -xzf - -C C:\src'
+    else
+      sshv "$n" 'rm -rf ~/src && mkdir ~/src && tar -xzf - -C ~/src && cd ~/src &&
+        { ! command -v git >/dev/null || { git init -q && git add -A && git -c user.name=gcx -c user.email=gcx@localhost commit -qm snapshot; }; }'
+    fi
+  log "pushed $dir"
+}
+
+cmd_get() {
+  [ $# -ge 2 ] || die "usage: gcx get NAME PATH... [--out DIR]"
+  local n=$1 out= paths=(); shift; vm "$n"
+  while [ $# -gt 0 ]; do
+    case $1 in --out) out=$2; shift 2 ;; *) paths+=("$1"); shift ;; esac
+  done
+  out=${out:-$STATE/out/$n}; mkdir -p "$out"
+  if [ "$VOS" = windows ]; then
+    sshv "$n" "cd /d C:\\src && tar -czf - ${paths[*]}" | tar -xzf - -C "$out"
+  else
+    sshv "$n" "cd ~/src && tar -czf - $(printf '%q ' "${paths[@]}")" | tar -xzf - -C "$out"
+  fi
+  log "fetched ${paths[*]} -> $out"
+}
+
+cmd_sh() {
+  [ $# -ge 1 ] || die "usage: gcx sh NAME [CMD]"
+  local n=$1; shift
+  if [ $# -eq 0 ]; then sshv "$n" -t; else remote "$n" "$*"; fi
+}
+
+cmd_rm() {
+  [ $# -ge 1 ] || die "usage: gcx rm NAME... | --all"
+  local rows; rows=$(G compute instances list --filter="$OWN" --format='value(name,zone.basename())')
+  local names=("$@")
+  if [ "$1" = --all ]; then mapfile -t names < <(cut -f1 <<<"$rows"); fi
+  local n z
+  for n in "${names[@]}"; do
+    [ -n "$n" ] || continue
+    z=$(awk -v n="$n" '$1 == n {print $2}' <<<"$rows")
+    [ -n "$z" ] || { log "$n: not a running gcx VM, skipped"; continue; }
+    # delete has no --async; it takes ~1 min, so it runs detached (errors: ~/.cache/gcx/rm.log)
+    setsid nohup gcloud --project "$PROJECT" --quiet compute instances delete "$n" --zone "$z" >>"$STATE/rm.log" 2>&1 &
+    log "deleting $n"
+    echo "$(date +%s) $n" >> "$STATE/ended"
+    rm -f "$STATE/vm/$n" "$STATE/known_hosts/$n"
+  done
+}
+
+cmd_ls() {
+  local now; now=$(date +%s)
+  G compute instances list --filter="$OWN" \
+    --format='value(name,zone.basename(),machineType.basename(),status,scheduling.provisioningModel,labels.expires,networkInterfaces[0].accessConfigs[0].natIP)' |
+    awk -v now="$now" 'BEGIN {printf "%-28s %-18s %-16s %-11s %-5s %-8s %s\n","NAME","ZONE","MACHINE","STATUS","SPOT","LEFT","IP"}
+      {printf "%-28s %-18s %-16s %-11s %-5s %-8s %s\n",$1,$2,$3,$4,($5=="SPOT"?"yes":"no"),int(($6-now)/60)"m",$7}'
+}
+
+cmd_cost() {
+  [ -s "$STATE/ledger" ] || { echo "no gcx VMs created from this machine yet"; return; }
+  local running; running=$(G compute instances list --filter="$OWN" --format='value(name)')
+  awk -v now="$(date +%s)" -v run="$running" -v ended="$STATE/ended" '
+    BEGIN { split(run, r, "\n"); for (i in r) live[r[i]] = 1
+            while ((getline l < ended) > 0) { split(l, e, " "); end[e[2]] = e[1] } }
+    { start=$1; name=$2; rate=$4; until=$5
+      stop = (name in live) ? now : ((name in end && end[name] < until) ? end[name] : (until < now ? until : now))
+      h = (stop - start) / 3600; c = h * rate
+      if (start > now - 86400) day += c
+      if (start > now - 30*86400) month += c
+      if (name in live) { burn += rate; n++ } }
+    END { printf "running: %d VMs, $%.2f/h\nlast 24h: ~$%.2f   last 30 days: ~$%.2f  (estimate from the local ledger: list prices, TTL as upper bound)\n", n, burn, day, month }
+  ' "$STATE/ledger"
+}
+
+cmd_run() {
+  [ $# -ge 1 ] || die "usage: gcx run PROFILE [--ttl] [--job] [--std] [--src DIR] [--get PATH]... [--out DIR] [--keep] -- CMD"
+  local prof=$1 up=() src= gets=() out= keep= envcmds=() ec shards=1 all=("$@"); shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --shards) shards=$2; shift 2 ;;
+      --ttl|--job) up+=("$1" "$2"); shift 2 ;;
+      --std) up+=(--std); shift ;;
+      --src) src=$2; shift 2 ;;
+      --get) gets+=("$2"); shift 2 ;;
+      --out) out=$2; shift 2 ;;
+      --keep) keep=1; shift ;;
+      --env) ENVS+=("$2"); shift 2 ;;
+      --env-cmd) envcmds+=("$2"); shift 2 ;;
+      --) shift; break ;;
+      *) die "run: unknown option $1 (put the command after --)" ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "run: no command after --"
+  [ "$shards" -le 1 ] || { run_shards "$shards" "${all[@]}"; return; }
+  [[ -n "$src" && "${up[*]}" != *--job* ]] && up+=(--job "$(basename "$(readlink -f "$src")")")
+  local name; name=$(cmd_up "$prof" "${up[@]}")
+  # shellcheck disable=SC2064
+  [ -n "$keep" ] || trap "gcx_cleanup $name" EXIT
+  out=${out:-$STATE/out/$name}; mkdir -p "$out"
+  [ -z "$src" ] || cmd_push "$name" "$src"
+  for ec in "${envcmds[@]}"; do ENVS+=("${ec%%=*}=$(bash -c "${ec#*=}")") || die "--env-cmd ${ec%%=*} failed"; done
+  log "running on $name: $*"
+  local rc=0
+  remote "$name" "$*" 2>&1 | tee "$out/log" || rc=${PIPESTATUS[0]}
+  [ ${#gets[@]} -eq 0 ] || cmd_get "$name" "${gets[@]}" --out "$out" || log "fetch failed"
+  [ $rc -ne 255 ] || log "ssh dropped (exit 255): a spot VM may have been preempted; retry, or add --std"
+  log "exit $rc, log in $out/log${keep:+, VM kept: $name (gcx rm $name)}"
+  return $rc
+}
+gcx_cleanup() { cmd_rm "$1" 2>/dev/null || true; }
+
+run_shards() { # N PROFILE ARGS... -- CMD : N VMs in parallel, each with GCX_SHARD (0..N-1) and GCX_SHARDS
+  local n=$1 i clean=() base pids=() rc=0 r; shift
+  while [ $# -gt 0 ]; do if [ "$1" = --shards ]; then shift 2; else clean+=("$1"); shift; fi; done
+  base=$STATE/out/shards-$(date +%Y%m%d-%H%M%S); mkdir -p "$base"
+  log "$n shards in parallel; logs in $base/shard-<i>.log"
+  for ((i = 0; i < n; i++)); do
+    "$0" run "${clean[0]}" --env "GCX_SHARD=$i" --env "GCX_SHARDS=$n" --out "$base/$i" "${clean[@]:1}" > "$base/shard-$i.log" 2>&1 &
+    pids+=($!)
+  done
+  for ((i = 0; i < n; i++)); do
+    r=0; wait "${pids[$i]}" || r=$?
+    if [ $r -eq 0 ]; then log "shard $i: ok"; else log "shard $i: exit $r (tail below)"; tail -n 25 "$base/shard-$i.log" >&2; rc=1; fi
+  done
+  log "shards done: $([ $rc -eq 0 ] && echo all passed || echo some failed), logs in $base"
+  return $rc
+}
+
+cmd_image() {
+  local os=${1:-}; case $os in linux) prof=small ;; windows) prof=windows ;; *) die "usage: gcx image linux|windows" ;; esac
+  local name; name=$(GCX_BASE=1 cmd_up "$prof" --ttl 3h --job "image-$os" --std)
+  trap "gcx_cleanup $name" EXIT
+  vm "$name"
+  if [ "$os" = linux ]; then
+    sshv "$name" 'sudo bash -s' < "$ROOT/gcp/image-linux.sh"
+    G compute instances stop "$name" --zone "$ZONE"
+  else
+    put "$name" "$ROOT/gcp/image-windows.ps1" gcx-setup.ps1
+    sshv "$name" 'powershell -NoProfile -ExecutionPolicy Bypass -File gcx-setup.ps1'
+    log "generalizing (GCESysprep); the VM stops itself"
+    sshv "$name" 'GCESysprep' || true
+    local t=0
+    until [ "$(G compute instances describe "$name" --zone "$ZONE" --format='value(status)')" = TERMINATED ]; do
+      sleep 10; t=$((t + 10)); [ $t -lt 900 ] || die "$name did not stop after sysprep"
+    done
+  fi
+  local img="gcx-$os-$(date +%Y%m%d-%H%M)"
+  G compute images create "$img" --source-disk "$name" --source-disk-zone "$ZONE" \
+    --family "gcx-$os" --storage-location "$REGION" --labels owner=$OWNER,gcx=1
+  log "image $img ready (family gcx-$os)"
+  G compute images list --filter="family=gcx-$os" --sort-by=~creationTimestamp --format='value(name)' |
+    tail -n +3 | while read -r old; do G compute images delete "$old" >/dev/null && log "deleted old image $old"; done
+}
+
+main() {
+  local c=${1:-help}; shift || true
+  case $c in
+    run|up|push|get|sh|rm|ls|cost|profiles|image) "cmd_$c" "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+# One line, so bash never reads past it: a git pull that rewrites this file can't splice into running jobs.
+main "$@"; exit

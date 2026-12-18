@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Update everything in one go, then run doctor.
 step() { printf '\n== %s\n' "$1"; }
+step dotfiles; git -C ~/dotfiles pull --rebase --autostash && (cd ~/dotfiles && stow -t ~ $(sed -n "s/^stow: //p" packages.txt))  # changes from other machines, linked
 step apt;      sudo apt-get update -qq && sudo apt-get upgrade -y
 step mise;     mise self-update -y && mise upgrade
 step npm;      npm update -g
@@ -11,5 +12,6 @@ step claude;   claude update
 step plugins;  claude plugin marketplace update && for p in $(claude plugin list 2>/dev/null | sed -n 's/.*❯ \(\S*@\S*\).*/\1/p'); do claude plugin update "$p"; done
 step opencode; opencode upgrade; rm -rf ~/.cache/opencode/packages  # plugins (context-mode etc.) refetch latest on next start
 step herdr;    hc update  # the Herdr app updates itself
+step konsole-glass; ~/dotfiles/scripts/konsole-glass.sh  # the layout and mods, from GitHub
 step nvim;     nvim --headless -c 'lua vim.pack.update(nil, {force=true})' -c 'lua require("nvim-treesitter").update():wait(300000)' -c 'qa' 2>&1 | tail -3
 doctor

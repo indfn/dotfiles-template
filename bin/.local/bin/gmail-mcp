@@ -6,4 +6,4 @@
 # so open it on a laptop with `ssh -L 8765:localhost:8765 <this box>` running.
 set -a; . ~/.secrets.env; set +a
 export WORKSPACE_MCP_PORT=8765 OAUTHLIB_INSECURE_TRANSPORT=1
-exec workspace-mcp --single-user --permissions gmail:send drive:full docs:full sheets:full --tool-tier core "$@"
+exec workspace-mcp --single-user --permissions gmail:send drive:full docs:full sheets:full --tool-tier complete "$@"
