@@ -2,7 +2,9 @@
 
 `gcx` (in `bin/.local/bin`) lets agents run heavy jobs (builds, full test suites, Windows builds) on
 VMs that live minutes to hours, in the project `gcloud config get project` names (or `GCX_PROJECT`).
-The region is `asia-southeast1` unless you set `GCX_REGION` and `GCX_ZONES`. Agents learn it from the
+VMs go to the first region in `GCX_REGIONS` (default: six Asian regions starting at `GCX_REGION`, `asia-southeast1`)
+and machine family (N2D, then N2, then C2D) with quota free; quota is per region and family, so this multiplies
+capacity. When every region is full, gcx waits up to `GCX_WAIT_MIN` (30) minutes for VMs to end. Agents learn it from the
 `gcx` skill.
 
 ## Setup (once per machine)
@@ -53,7 +55,11 @@ gcx up windows --ttl 4h --job build        # -> gcx-build-1a2b3c
 gcx push gcx-build-1a2b3c .; gcx sh gcx-build-1a2b3c 'npm ci; npm run build'; gcx get gcx-build-1a2b3c out; gcx rm gcx-build-1a2b3c
 ```
 
-On Windows, commands run in PowerShell in `C:\src`; on Linux, in bash in `~/src`.
+On Windows, commands run in PowerShell in `C:\src` (or `GCX_WIN_SRC`); on Linux, in bash in `~/src`. Each Windows VM
+signs in a local admin `gcxrun` at boot, with a random password only that VM holds (`gcp/windows-specialize.ps1`),
+and jobs run on that desktop as a scheduled task with their output streamed back (`gcp/windows-launch.ps1`), the
+session a CI runner has: sandboxed (AppContainer) processes and windows fail without one. `GCX_NO_DESKTOP=1`
+runs over plain ssh.
 
 `--shards N` starts N VMs at once, runs the same command on each with `GCX_SHARD` (0..N-1) and `GCX_SHARDS` set,
 and prints a pass/fail line per shard (logs in `~/.cache/gcx/out/shards-<time>/`). A suite that takes 15 min on one

@@ -5,12 +5,14 @@
 set -euo pipefail
 
 PROJECT=${GCX_PROJECT:-$(gcloud config get project 2>/dev/null)}
-REGION=${GCX_REGION:-asia-southeast1}
-ZONES=${GCX_ZONES:-asia-southeast1-b asia-southeast1-a asia-southeast1-c}
+REGION=${GCX_REGION:-asia-southeast1} # home region (images); VMs go to the first of REGIONS with quota free
+REGIONS=${GCX_REGIONS:-$REGION asia-southeast2 asia-east1 asia-northeast1 asia-northeast3 asia-east2}
+WAIT_MIN=${GCX_WAIT_MIN:-30} # when every region is full, wait this long for quota before giving up
 MAX_VMS=${GCX_MAX_VMS:-0}   # 0 = no cap (Google quota still applies)
 MAX_CPUS=${GCX_MAX_CPUS:-0}
 MAX_TTL_MIN=720
 KEY=~/.ssh/gcx_ed25519
+WSRC=${GCX_WIN_SRC:-C:\src} # where push puts the checkout on Windows (a CI-like path when tests care)
 STATE=~/.cache/gcx
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)
 export PATH="$(dirname "$(readlink -f "$0")"):$PATH" # helpers next to gcx, for --env-cmd
@@ -31,7 +33,7 @@ gcx run PROFILE [opts] [--src DIR] [--get PATH]... [--out DIR] [--keep] [--env K
                        --shards N: N VMs at once, each gets GCX_SHARD (0..N-1) and GCX_SHARDS
 gcx up PROFILE [opts]  create a VM and wait for ssh; prints its name
     opts: --ttl 2h (max 12h; Google deletes the VM then)  --job NAME  --std (not spot)
-gcx push NAME DIR      upload DIR's git files (tracked + untracked, not ignored) to ~/src (C:\src)
+gcx push NAME DIR      upload DIR's git files (tracked + untracked, not ignored) to ~/src (Windows: C:\src, or $GCX_WIN_SRC)
 gcx sh NAME [CMD]      run CMD in ~/src (bash; PowerShell on Windows), or open a shell
 gcx get NAME PATH... [--out DIR]   fetch paths (relative to src) into DIR (default ~/.cache/gcx/out/NAME)
 gcx ls | gcx rm NAME...|--all | gcx cost | gcx profiles
@@ -53,7 +55,8 @@ profile() {
 }
 PROFILES="small linux linux-32 big-ram windows windows-32"
 
-# USD/hour in Singapore (Cloud Billing catalog, 2026-12): vCPU + GB RAM (N2D, or C2D when N2D quota is full),
+# USD/hour in Singapore (Cloud Billing catalog, 2026-12; other Asian regions differ by up to ~1.5x for spot):
+# vCPU + GB RAM (N2D, or N2 / C2D when N2D quota is full),
 # spot or standard, Windows Server license per vCPU, pd-balanced per GB.
 price() { # machine os spot(1/0) disk_gb
   local cpus=${1##*-} gb_per
@@ -61,6 +64,7 @@ price() { # machine os spot(1/0) disk_gb
   awk -v c="$cpus" -v g="$((cpus * gb_per))" -v w="$([ "$2" = windows ] && echo 1 || echo 0)" -v s="$3" -v d="$4" -v m="$1" 'BEGIN {
     cpu = s ? 0.00792 : 0.03393; ram = s ? 0.00106 : 0.00455
     if (m ~ /^c2d/) { cpu = s ? 0.02188 : 0.03647; ram = s ? 0.00293 : 0.00488 }
+    if (m ~ /^n2-/) { cpu = s ? 0.01707 : 0.03900; ram = s ? 0.00229 : 0.00523 }
     printf "%.2f", c*cpu + g*ram + w*c*0.046 + d*0.11/730 }'
 }
 
@@ -70,6 +74,12 @@ cmd_profiles() {
     profile "$p"
     printf '%-11s %-16s %-8s %5sG %10s %10s\n' "$p" "$M" "$OS" "$DISK" "$(price $M $OS 1 $DISK)" "$(price $M $OS 0 $DISK)"
   done
+}
+
+zones_of() { # REGION -> its zones (cached)
+  local f=$STATE/zones-$1
+  [ -s "$f" ] || G compute zones list --filter="region:$1 AND status:UP" --format='value(name)' | sort > "$f"
+  cat "$f"
 }
 
 ttl_minutes() {
@@ -129,11 +139,16 @@ remote() { # NAME CMD : run CMD in the src dir, in bash (linux) or PowerShell (w
   if [ "$VOS" = windows ]; then
     { echo "Remove-Item \$PSCommandPath; \$ProgressPreference = 'SilentlyContinue'"
       for kv in "${ENVS[@]}"; do v=${kv#*=}; printf "\$env:%s = '%s'\n" "${kv%%=*}" "${v//\'/\'\'}"; done
-      echo 'if (Test-Path C:\src) { Set-Location C:\src }'
-      printf '& {\n%s\n}\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n' "$c"; } > "$f"
+      echo "if (Test-Path '$WSRC') { Set-Location '$WSRC' }"
+      printf '%s\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n' "$c"; } > "$f"
     put "$n" "$f" gcx-job.ps1
     rm -f "$f"
-    sshv "$n" 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File gcx-job.ps1'
+    if [ -n "${GCX_NO_DESKTOP:-}" ]; then
+      sshv "$n" 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File gcx-job.ps1'
+    else # on gcxrun's signed-in desktop, like a CI runner (gcp/windows-launch.ps1)
+      put "$n" "$ROOT/gcp/windows-launch.ps1" gcx-launch.ps1
+      sshv "$n" 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File gcx-launch.ps1'
+    fi
   else
     { echo 'rm -f ~/.gcx-job.sh; set -o pipefail; cd ~/src 2>/dev/null || cd'
       for kv in "${ENVS[@]}"; do printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"; done
@@ -176,35 +191,46 @@ cmd_up() {
   ensure_key
   local images; images=$(image_flags)
 
-  exec 9>"$STATE/up.lock"; flock 9
-  local have; have=$(G compute instances list --filter="$OWN" --format='value(machineType.basename())')
-  local nvm ncpu; nvm=$(grep -c . <<<"$have" || true)
-  ncpu=$(awk -F- '{s+=$NF} END {print s+0}' <<<"$have")
-  [ "$MAX_VMS" -eq 0 ] || [ "$nvm" -lt "$MAX_VMS" ] || die "cap: $nvm gcx VMs already running (max $MAX_VMS). gcx ls / gcx rm"
-  [ "$MAX_CPUS" -eq 0 ] || [ $((ncpu + cpus)) -le "$MAX_CPUS" ] || die "cap: $ncpu vCPUs in use, +$cpus > $MAX_CPUS. gcx ls / gcx rm"
+  if [ "$MAX_VMS" -gt 0 ] || [ "$MAX_CPUS" -gt 0 ]; then
+    local have nvm ncpu; have=$(G compute instances list --filter="$OWN" --format='value(machineType.basename())')
+    nvm=$(grep -c . <<<"$have" || true); ncpu=$(awk -F- '{s+=$NF} END {print s+0}' <<<"$have")
+    [ "$MAX_VMS" -eq 0 ] || [ "$nvm" -lt "$MAX_VMS" ] || die "cap: $nvm gcx VMs already running (max $MAX_VMS). gcx ls / gcx rm"
+    [ "$MAX_CPUS" -eq 0 ] || [ $((ncpu + cpus)) -le "$MAX_CPUS" ] || die "cap: $ncpu vCPUs in use, +$cpus > $MAX_CPUS. gcx ls / gcx rm"
+  fi
 
-  local z err meta="enable-oslogin=FALSE,block-project-ssh-keys=TRUE"
-  # Windows images ship without an ssh server: the guest agent's package installs it at first boot
-  [ "$OS" = windows ] && meta+=",enable-windows-ssh=TRUE,sysprep-specialize-script-cmd=googet -noconfirm=true install google-compute-engine-ssh"
+  local z err r fam meta="enable-oslogin=FALSE,block-project-ssh-keys=TRUE"
+  # Windows: ssh server + a signed-in desktop user for jobs, set up at first boot (gcp/windows-specialize.ps1)
+  local files="ssh-keys=$STATE/ssh-keys"
+  [ "$OS" = windows ] && meta+=",enable-windows-ssh=TRUE" && files+=",sysprep-specialize-script-ps1=$ROOT/gcp/windows-specialize.ps1"
   # shellcheck disable=SC2086
   create_vm() { G compute instances create "$name" --zone "$z" --machine-type "$M" $images \
       --boot-disk-size "${DISK}GB" --boot-disk-type pd-balanced \
       --no-service-account --no-scopes \
       --labels "owner=$OWNER,gcx=1,profile=$prof,os=$OS,job=$job,expires=$expires" \
-      --metadata "$meta" --metadata-from-file "ssh-keys=$STATE/ssh-keys" \
+      --metadata "$meta" --metadata-from-file "$files" \
       --max-run-duration "${min}m" --instance-termination-action DELETE \
-      ${spot:+--provisioning-model SPOT} --async 2>&1; }
-  for z in $ZONES; do
-    if err=$(create_vm); then break; fi
-    if grep -q "Quota 'N2D_CPUS' exceeded" <<<"$err" && [[ $M == n2d-* ]]; then
-      M=c2d-${M#n2d-}; log "N2D vCPU quota full: using $M (C2D quota) instead"
-      if err=$(create_vm); then break; fi
-    fi
-    grep -qiE 'exhausted|stockout|unavailable|does not have enough resources' <<<"$err" || die "create failed: $err"
-    log "$z has no ${spot:+spot }$M right now, trying the next zone"; z=
+      ${spot:+--provisioning-model SPOT} 2>&1 >/dev/null; }
+  # Quota is per region and per machine family: N2D, then N2, then C2D in each region, region after region,
+  # and when all are full, wait for VMs to end.
+  local fams=${M%%-*} size=${M#*-} until=$(($(date +%s) + WAIT_MIN * 60))
+  [ "$fams" = n2d ] && fams="n2d n2 c2d"
+  while :; do
+    for r in $REGIONS; do
+      for fam in $fams; do
+        M=$fam-$size
+        for z in $(zones_of "$r"); do
+          if err=$(create_vm); then break 4; fi
+          if grep -qE "Quota '[A-Z0-9_]+' exceeded|machineType|not supported|does not exist in zone" <<<"$err"; then
+            log "$r: no $M ($(grep -oE "Quota '[A-Z0-9_]+' exceeded|machineType[^.]*|not supported" <<<"$err" | head -1))"; continue 2
+          fi
+          grep -qiE 'exhausted|stockout|unavailable|does not have enough resources' <<<"$err" || die "create failed: $err"
+          log "$z has no ${spot:+spot }$M right now, trying the next zone"
+        done
+      done
+    done
+    [ "$(date +%s)" -lt "$until" ] || die "no quota or capacity for ${size} in: $REGIONS (waited ${WAIT_MIN} min)"
+    log "every region is full for $size: waiting 60 s for quota (gcx ls; up to ${WAIT_MIN} min)"; sleep 60
   done
-  [ -n "$z" ] || die "no zone in $REGION has $M free now; try --std or another profile"
-  flock -u 9
   # shellcheck disable=SC2064
   trap "gcx_cleanup $name" EXIT # until ssh answers, a failed or interrupted up deletes its VM
   echo "$(date +%s) $name $prof $(price $M $OS ${spot:-0} $DISK) $expires" >> "$STATE/ledger"
@@ -226,13 +252,14 @@ cmd_push() {
   [ $# -eq 2 ] || die "usage: gcx push NAME DIR"
   local n=$1 dir=$2; vm "$n"
   git -C "$dir" rev-parse --show-toplevel >/dev/null 2>&1 || die "$dir is not a git checkout"
-  local gz; gz=$(command -v pigz || echo gzip)
+  local gz branch; gz=$(command -v pigz || echo gzip)
+  branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null | tr -c 'A-Za-z0-9._/\n-' -); [ "$branch" != HEAD ] || branch=main
   (cd "$dir" && git ls-files -co --exclude-standard -z | tar --null -T - --ignore-failed-read -cf - 2>/dev/null) | $gz -1 |
     if [ "$VOS" = windows ]; then
-      sshv "$n" '(if exist C:\src rmdir /s /q C:\src) & mkdir C:\src && tar -xzf - -C C:\src'
+      sshv "$n" "(if exist $WSRC rmdir /s /q $WSRC) & mkdir $WSRC && tar -xzf - -C $WSRC && cd /d $WSRC && git init -q -b $branch && git -c core.autocrlf=false add -A -f && git -c user.name=gcx -c user.email=gcx@localhost commit -qm snapshot >nul"
     else
       sshv "$n" 'rm -rf ~/src && mkdir ~/src && tar -xzf - -C ~/src && cd ~/src &&
-        { ! command -v git >/dev/null || { git init -q && git add -A && git -c user.name=gcx -c user.email=gcx@localhost commit -qm snapshot; }; }'
+        { ! command -v git >/dev/null || { git init -q -b '"$branch"' && git add -A -f && git -c user.name=gcx -c user.email=gcx@localhost commit -qm snapshot; }; }'
     fi
   log "pushed $dir"
 }
@@ -245,7 +272,7 @@ cmd_get() {
   done
   out=${out:-$STATE/out/$n}; mkdir -p "$out"
   if [ "$VOS" = windows ]; then
-    sshv "$n" "cd /d C:\\src && tar -czf - ${paths[*]}" | tar -xzf - -C "$out"
+    sshv "$n" "cd /d $WSRC && tar -czf - ${paths[*]}" | tar -xzf - -C "$out"
   else
     sshv "$n" "cd ~/src && tar -czf - $(printf '%q ' "${paths[@]}")" | tar -xzf - -C "$out"
   fi
