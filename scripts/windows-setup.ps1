@@ -53,6 +53,7 @@ if (-not $mine -or -not $mine.hooks) { # a fresh Claude Code writes only theme/m
   $New = Get-Content (Join-Path $C "settings.json") -Raw | ConvertFrom-Json
   $New.statusLine.command = 'bash "$HOME/.claude/statusline-command.sh"'
   $New.hooks.PSObject.Properties.Remove("SessionStart") # the plugin deploys its own cache-heal hook
+  $New.hooks.PSObject.Properties.Remove("PreToolUse")   # claude-ask (the question queue) is Linux/macOS only
   if ($mine) { Copy-Item $S "$S.bak-$(Get-Date -Format yyyyMMdd-HHmmss)" }
   [IO.File]::WriteAllText($S, ($New | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
   Write-Host "Wrote $S from the repo's settings."

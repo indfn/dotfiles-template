@@ -53,13 +53,17 @@ gcx run linux --src . --ttl 1h --get dist -- 'npm ci && npm run build'     # dis
 gcx run linux --src . --shards 8 -- 'npm ci && npx vitest run --shard=$((GCX_SHARD + 1))/$GCX_SHARDS'
 gcx up windows --ttl 4h --job build        # -> gcx-build-1a2b3c
 gcx push gcx-build-1a2b3c .; gcx sh gcx-build-1a2b3c 'npm ci; npm run build'; gcx get gcx-build-1a2b3c out; gcx rm gcx-build-1a2b3c
+gcx run windows --put big.zip --src . -- '...'   # big.zip goes to C:\Users\gcx\ first
+gcx ssh NAME 'dir'; gcx reboot NAME          # plain ssh (cmd.exe on Windows); restart and wait
 ```
 
 On Windows, commands run in PowerShell in `C:\src` (or `GCX_WIN_SRC`); on Linux, in bash in `~/src`. Each Windows VM
 signs in a local admin `gcxrun` at boot, with a random password only that VM holds (`gcp/windows-specialize.ps1`),
 and jobs run on that desktop as a scheduled task with their output streamed back (`gcp/windows-launch.ps1`), the
 session a CI runner has: sandboxed (AppContainer) processes and windows fail without one. `GCX_NO_DESKTOP=1`
-runs over plain ssh.
+runs over plain ssh. The desktop has a virtual display (resizable, e.g. 1920x1080), and nothing opens over it at
+sign-in (no Server Manager, no network-discovery sidebar), so apps that check their window is visible work.
+`GCX_EXACT=1` keeps every VM on one machine family: when its quota is full gcx tries another region or waits.
 
 `--shards N` starts N VMs at once, runs the same command on each with `GCX_SHARD` (0..N-1) and `GCX_SHARDS` set,
 and prints a pass/fail line per shard (logs in `~/.cache/gcx/out/shards-<time>/`). A suite that takes 15 min on one

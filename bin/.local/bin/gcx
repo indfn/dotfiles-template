@@ -12,7 +12,7 @@ MAX_VMS=${GCX_MAX_VMS:-0}   # 0 = no cap (Google quota still applies)
 MAX_CPUS=${GCX_MAX_CPUS:-0}
 MAX_TTL_MIN=720
 KEY=~/.ssh/gcx_ed25519
-WSRC=${GCX_WIN_SRC:-C:\src} # where push puts the checkout on Windows (a CI-like path when tests care)
+WSRC=${GCX_WIN_SRC:-'C:\src'} # where push puts the checkout on Windows (a CI-like path when tests care)
 STATE=~/.cache/gcx
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)
 export PATH="$(dirname "$(readlink -f "$0")"):$PATH" # helpers next to gcx, for --env-cmd
@@ -27,14 +27,18 @@ log() { echo "gcx: $*" >&2; }
 
 usage() {
   cat <<'EOF'
-gcx run PROFILE [opts] [--src DIR] [--get PATH]... [--out DIR] [--keep] [--env K=V] [--env-cmd K=CMD] [--shards N] -- CMD
+gcx run PROFILE [opts] [--src DIR] [--get PATH]... [--put FILE]... [--out DIR] [--keep] [--env K=V] [--env-cmd K=CMD] [--shards N] -- CMD
                        one job: create, upload DIR, run CMD there, fetch PATHs, delete. Exit code = CMD's.
                        --env-cmd runs CMD on this machine just before the job (e.g. short-lived signed URLs)
+                       --put FILE: upload FILE to the home dir first (~/, Windows C:\Users\gcx\) (for big extras)
+                       GCX_EXACT=1: never fall back to another machine family (N2, C2D) when N2D quota is full
                        --shards N: N VMs at once, each gets GCX_SHARD (0..N-1) and GCX_SHARDS
 gcx up PROFILE [opts]  create a VM and wait for ssh; prints its name
     opts: --ttl 2h (max 12h; Google deletes the VM then)  --job NAME  --std (not spot)
 gcx push NAME DIR      upload DIR's git files (tracked + untracked, not ignored) to ~/src (Windows: C:\src, or $GCX_WIN_SRC)
 gcx sh NAME [CMD]      run CMD in ~/src (bash; PowerShell on Windows), or open a shell
+gcx ssh NAME [CMD]     plain ssh as gcx (Windows: cmd.exe, not the desktop session)
+gcx reboot NAME        restart the VM and wait until it answers again
 gcx get NAME PATH... [--out DIR]   fetch paths (relative to src) into DIR (default ~/.cache/gcx/out/NAME)
 gcx ls | gcx rm NAME...|--all | gcx cost | gcx profiles
 gcx image linux|windows   bake the warm image for that OS (~15 min linux, ~60 min windows)
@@ -121,10 +125,11 @@ sshv() { # NAME [ssh args...]
     "gcx@$IP" "$@"
 }
 
-put() { # NAME LOCAL REMOTE(relative to the home dir): over ssh stdin, since Windows' sshd has no scp/sftp
+put() { # NAME LOCAL REMOTE(a name in the home dir): over ssh stdin, since Windows' sshd has no scp/sftp
   vm "$1"
   if [ "$VOS" = windows ]; then
-    sshv "$1" "powershell -NoProfile -Command \"\$i=[Console]::OpenStandardInput(); \$o=[IO.File]::Create(\$HOME+'\\$3'); \$i.CopyTo(\$o); \$o.Close()\"" < "$2"
+    # as a tar stream: PowerShell's stdin stops after ~128 KB of binary over Windows' sshd; tar reads it whole
+    tar -C "$(dirname "$2")" --transform "s|.*|$3|" -cf - "$(basename "$2")" | sshv "$1" 'tar -xf - -C %USERPROFILE%'
   else
     sshv "$1" "cat > ~/$3" < "$2"
   fi
@@ -201,11 +206,13 @@ cmd_up() {
   local z err r fam meta="enable-oslogin=FALSE,block-project-ssh-keys=TRUE"
   # Windows: ssh server + a signed-in desktop user for jobs, set up at first boot (gcp/windows-specialize.ps1)
   local files="ssh-keys=$STATE/ssh-keys"
+  # Windows: a virtual display device too, or the desktop is 640x480 and cannot be resized (apps that measure windows)
+  local disp=; [ "$OS" = windows ] && disp=1
   [ "$OS" = windows ] && meta+=",enable-windows-ssh=TRUE" && files+=",sysprep-specialize-script-ps1=$ROOT/gcp/windows-specialize.ps1"
   # shellcheck disable=SC2086
   create_vm() { G compute instances create "$name" --zone "$z" --machine-type "$M" $images \
       --boot-disk-size "${DISK}GB" --boot-disk-type pd-balanced \
-      --no-service-account --no-scopes \
+      --no-service-account --no-scopes ${disp:+--enable-display-device} \
       --labels "owner=$OWNER,gcx=1,profile=$prof,os=$OS,job=$job,expires=$expires" \
       --metadata "$meta" --metadata-from-file "$files" \
       --max-run-duration "${min}m" --instance-termination-action DELETE \
@@ -213,7 +220,8 @@ cmd_up() {
   # Quota is per region and per machine family: N2D, then N2, then C2D in each region, region after region,
   # and when all are full, wait for VMs to end.
   local fams=${M%%-*} size=${M#*-} until=$(($(date +%s) + WAIT_MIN * 60))
-  [ "$fams" = n2d ] && fams="n2d n2 c2d"
+  # GCX_EXACT=1: this machine type only (tests calibrated on one shape): another region, or wait, never another family
+  [ "$fams" = n2d ] && [ -z "${GCX_EXACT:-}" ] && fams="n2d n2 c2d"
   while :; do
     for r in $REGIONS; do
       for fam in $fams; do
@@ -242,7 +250,7 @@ cmd_up() {
       --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)
   done
   echo "$ip $z $OS" > "$STATE/vm/$name"
-  log "$name ($prof, $M${spot:+ spot}, \$$(price $M $OS ${spot:-0} $DISK)/h, deleted by Google at $(date -d @"$expires" +%H:%M)) waiting for ssh"
+  log "$name ($prof, $M${spot:+ spot} in $z, \$$(price $M $OS ${spot:-0} $DISK)/h, deleted by Google at $(date -d @"$expires" +%H:%M)) waiting for ssh"
   wait_ssh "$name" "$([ "$OS" = windows ] && echo 900 || echo 300)"
   trap - EXIT
   echo "$name"
@@ -253,7 +261,7 @@ cmd_push() {
   local n=$1 dir=$2; vm "$n"
   git -C "$dir" rev-parse --show-toplevel >/dev/null 2>&1 || die "$dir is not a git checkout"
   local gz branch; gz=$(command -v pigz || echo gzip)
-  branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null | tr -c 'A-Za-z0-9._/\n-' -); [ "$branch" != HEAD ] || branch=main
+  branch=$(git -C "$dir" symbolic-ref --short -q HEAD | tr -c 'A-Za-z0-9._/\n-' - || true); [ -n "$branch" ] || branch=main # detached or no commit yet
   (cd "$dir" && git ls-files -co --exclude-standard -z | tar --null -T - --ignore-failed-read -cf - 2>/dev/null) | $gz -1 |
     if [ "$VOS" = windows ]; then
       sshv "$n" "(if exist $WSRC rmdir /s /q $WSRC) & mkdir $WSRC && tar -xzf - -C $WSRC && cd /d $WSRC && git init -q -b $branch && git -c core.autocrlf=false add -A -f && git -c user.name=gcx -c user.email=gcx@localhost commit -qm snapshot >nul"
@@ -277,6 +285,19 @@ cmd_get() {
     sshv "$n" "cd ~/src && tar -czf - $(printf '%q ' "${paths[@]}")" | tar -xzf - -C "$out"
   fi
   log "fetched ${paths[*]} -> $out"
+}
+
+cmd_reboot() { # NAME: restart the VM and wait for ssh (Windows: and its signed-in desktop, which the next job waits for)
+  [ $# -eq 1 ] || die "usage: gcx reboot NAME"
+  local n=$1; vm "$n"
+  if [ "$VOS" = windows ]; then sshv "$n" 'shutdown /r /t 3 /f' >/dev/null || true; else sshv "$n" 'sudo systemctl reboot' || true; fi
+  sshv "$n" -O exit >/dev/null 2>&1 || true # the shared connection dies with the VM
+  sleep 30
+  wait_ssh "$n" 600
+  log "$n rebooted"
+}
+cmd_ssh() { # NAME [ssh args]: plain ssh as gcx (Windows: cmd.exe shell, not the desktop); for tools like gcx-rig
+  [ $# -ge 1 ] || die "usage: gcx ssh NAME [CMD]"; sshv "$@"
 }
 
 cmd_sh() {
@@ -329,7 +350,7 @@ cmd_cost() {
 
 cmd_run() {
   [ $# -ge 1 ] || die "usage: gcx run PROFILE [--ttl] [--job] [--std] [--src DIR] [--get PATH]... [--out DIR] [--keep] -- CMD"
-  local prof=$1 up=() src= gets=() out= keep= envcmds=() ec shards=1 all=("$@"); shift
+  local prof=$1 up=() src= gets=() puts=() out= keep= envcmds=() ec f shards=1 all=("$@"); shift
   while [ $# -gt 0 ]; do
     case $1 in
       --shards) shards=$2; shift 2 ;;
@@ -337,6 +358,7 @@ cmd_run() {
       --std) up+=(--std); shift ;;
       --src) src=$2; shift 2 ;;
       --get) gets+=("$2"); shift 2 ;;
+      --put) puts+=("$2"); shift 2 ;;
       --out) out=$2; shift 2 ;;
       --keep) keep=1; shift ;;
       --env) ENVS+=("$2"); shift 2 ;;
@@ -353,6 +375,7 @@ cmd_run() {
   [ -n "$keep" ] || trap "gcx_cleanup $name" EXIT
   out=${out:-$STATE/out/$name}; mkdir -p "$out"
   [ -z "$src" ] || cmd_push "$name" "$src"
+  for f in "${puts[@]}"; do put "$name" "$f" "$(basename "$f")" || die "--put $f failed"; done
   for ec in "${envcmds[@]}"; do ENVS+=("${ec%%=*}=$(bash -c "${ec#*=}")") || die "--env-cmd ${ec%%=*} failed"; done
   log "running on $name: $*"
   local rc=0
@@ -367,7 +390,7 @@ gcx_cleanup() { cmd_rm "$1" 2>/dev/null || true; }
 run_shards() { # N PROFILE ARGS... -- CMD : N VMs in parallel, each with GCX_SHARD (0..N-1) and GCX_SHARDS
   local n=$1 i clean=() base pids=() rc=0 r; shift
   while [ $# -gt 0 ]; do if [ "$1" = --shards ]; then shift 2; else clean+=("$1"); shift; fi; done
-  base=$STATE/out/shards-$(date +%Y%m%d-%H%M%S); mkdir -p "$base"
+  base=$STATE/out/shards-$(date +%Y%m%d-%H%M%S)-$$; mkdir -p "$base"
   log "$n shards in parallel; logs in $base/shard-<i>.log"
   for ((i = 0; i < n; i++)); do
     "$0" run "${clean[0]}" --env "GCX_SHARD=$i" --env "GCX_SHARDS=$n" --out "$base/$i" "${clean[@]:1}" > "$base/shard-$i.log" 2>&1 &
@@ -410,7 +433,7 @@ cmd_image() {
 main() {
   local c=${1:-help}; shift || true
   case $c in
-    run|up|push|get|sh|rm|ls|cost|profiles|image) "cmd_$c" "$@" ;;
+    run|up|push|get|sh|ssh|reboot|rm|ls|cost|profiles|image) "cmd_$c" "$@" ;;
     help|-h|--help) usage ;;
     *) usage >&2; exit 2 ;;
   esac

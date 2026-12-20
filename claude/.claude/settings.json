@@ -61,6 +61,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.local/bin/claude-ask\" hook",
+            "timeout": 7200
+          }
+        ]
+      }
     ]
   },
   "statusLine": {

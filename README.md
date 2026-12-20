@@ -19,7 +19,7 @@ Fork it, clone it to `~/dotfiles`, run one script, then make it yours.
 | `claude/` | Claude Code: global `CLAUDE.md`, settings, two agents, status line | `~/.claude` |
 | `opencode/` | opencode config and a plugin that runs the verify hook | `~/.config/opencode` |
 | `agents/` | skills shared by Claude Code and opencode (pstack principles, `poteto-mode`, herdr, gcx, frontend design, …) | `~/.agents`, one link per skill in `~/.claude/skills` |
-| `bin/` | `doctor` (health check), `up` (update everything), `agent-verify`, `gmail-mcp`, `gcx` (cloud VMs) | `~/.local/bin` |
+| `bin/` | `doctor` (health check), `up` (update everything), `agent-verify`, `gmail-mcp`, `gcx` (cloud VMs), `claude-ask` (question queue) | `~/.local/bin` |
 | `gcp/` | `gcx` docs and the scripts that bake its VM images | – |
 | `hosts/<name>/` | one folder per machine, made from `hosts/example` on first setup | `~/.config/host` |
 | `scripts/` | Windows setup, skill linking, pstack sync, Herdr Glass / Konsole Glass install | – |
@@ -122,13 +122,20 @@ The config uses the same skills and verify hook, plus these MCP servers. Each ne
 
 `bootstrap.sh` installs Herdr on Linux; on Windows use the installer from [herdr.dev](https://herdr.dev).
 On Linux it also sets up the Konsole Glass look (Konsole colours on glass panels, shader backgrounds,
-Inbox/PRs/Todo panels): `scripts/herdr-glass.sh` installs [Herdr Glass](https://github.com/noah4520/herdr-glass)
+Questions/PRs/Todo panels): `scripts/herdr-glass.sh` installs [Herdr Glass](https://github.com/noah4520/herdr-glass)
 at a reviewed commit, then `scripts/konsole-glass.sh` clones
 [herdr-konsole-glass](https://github.com/indfn/herdr-konsole-glass) and links its files into Herdr's config, so
 `up` (a `git pull`) is the whole update. Restart Herdr to see it. On Windows, run that repo's
 `scripts\install.ps1` after opening Herdr once. It expects
 [FiraCode Nerd Font](https://github.com/ryanoasis/nerd-fonts/releases/latest) and
 [Geist](https://github.com/vercel/geist-font/releases/latest).
+
+**Questions from agents.** Every Claude Code session's AskUserQuestion goes to a queue on its machine
+(`claude-ask`, a PreToolUse hook in `claude/.claude/settings.json`) instead of blocking in the session. Answer it
+from Konsole Glass's Questions panel (it opens by itself, from any Herdr machine), from a terminal with
+`claude-ask pick`, or hand it back to the session's own dialog. Unanswered after 15 minutes (or the question's own
+`[wait 45m]`, up to 110), the session takes the option marked "(Recommended)" and says it was auto-picked, so no
+session waits for hours. `CLAUDE_ASK=off` turns it off for a session; Linux and macOS only.
 
 ## Cloud machines (optional)
 

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""claude-ask: AskUserQuestion questions from every Claude session on this machine go to one queue, answered from a
+popup (Konsole Glass kg-ask), from a terminal (claude-ask pick), or picked automatically when time runs out.
+
+  claude-ask hook            PreToolUse hook (matcher AskUserQuestion): queue the question, wait for an answer, answer
+                             the tool with it. Timeout: the recommended option ("(Recommended)" label, else the first),
+                             marked "auto-picked" so the agent knows. Anything wrong: exit 0, the normal dialog shows.
+  claude-ask ls [--json]     open questions
+  claude-ask answer ID JSON  answer: {"answers": {"<question text>": "<label>" | "<a>, <b>" | "<own text>"}}
+                             or {"native": true}: show the question in the session's own dialog instead
+  claude-ask pick [ID]       answer in this terminal (numbered options, own text, or n = the session's own dialog)
+
+Queue: ~/.claude/asks/<id>.json (the question) and <id>.answer.json (the answer, written whole by rename).
+Wait: CLAUDE_ASK_WAIT (minutes, default 15); a question's text may end with "[wait 30m]" for its own (max 110 min;
+the hook's timeout in settings.json is 7200 s). CLAUDE_ASK=off: no queue, the normal dialog.
+"""
+import json, os, re, subprocess, sys, time, uuid
+
+Q = os.path.expanduser("~/.claude/asks")
+MAX_MIN = 110
+WAIT_RE = re.compile(r"\s*\[wait (\d+)\s*(m|min|h)?\]\s*$", re.I)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def write_whole(path, obj):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def recommended(q):
+    opts = q.get("options") or []
+    for o in opts:
+        if "(recommended)" in o.get("label", "").lower():
+            return o["label"]
+    return opts[0]["label"] if opts else ""
+
+
+def session_name():
+    t = os.environ.get("HC_TERMINAL_ID")
+    if not t:
+        return None
+    try:
+        r = subprocess.run(["hc", "get", t], capture_output=True, text=True, timeout=5)
+        return json.loads(r.stdout).get("name") or t
+    except Exception:
+        return t
+
+
+def open_questions():
+    out = []
+    if not os.path.isdir(Q):
+        return out
+    for f in sorted(os.listdir(Q)):
+        if not f.endswith(".json") or f.endswith(".answer.json"):
+            continue
+        p = os.path.join(Q, f)
+        try:
+            a = json.load(open(p))
+        except Exception:
+            continue
+        if not alive(a.get("pid", 0)) or os.path.exists(p[:-5] + ".answer.json"):
+            if not alive(a.get("pid", 0)):  # its session went away (Esc, exit): not a question any more
+                for x in (p, p[:-5] + ".answer.json"):
+                    try: os.remove(x)
+                    except FileNotFoundError: pass
+            continue
+        out.append(a)
+    return sorted(out, key=lambda a: a["created"])
+
+
+def hook():
+    try:
+        ev = json.load(sys.stdin)
+        if ev.get("tool_name") != "AskUserQuestion" or os.environ.get("CLAUDE_ASK", "on") == "off":
+            return 0
+        ti = ev.get("tool_input") or {}
+        qs = ti.get("questions") or []
+        if not qs or ti.get("answers"):
+            return 0
+        wait = float(os.environ.get("CLAUDE_ASK_WAIT", 15))
+        clean, own = [dict(q) for q in qs], []
+        for q in clean:
+            m = WAIT_RE.search(q.get("question", ""))
+            if m:
+                own.append(int(m.group(1)) * (60 if (m.group(2) or "m").lower() == "h" else 1))
+        wait = min(max(own) if own else wait, MAX_MIN)
+        os.makedirs(Q, exist_ok=True)
+        qid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        path = os.path.join(Q, qid + ".json")
+        now = time.time()
+        write_whole(path, {
+            "id": qid, "pid": os.getpid(), "session": ev.get("session_id"), "name": session_name(),
+            "cwd": ev.get("cwd"), "created": now, "deadline": now + wait * 60,
+            "questions": [{"question": q.get("question", ""), "header": q.get("header", ""),
+                           "multiSelect": bool(q.get("multiSelect")), "recommended": recommended(q),
+                           "options": [{"label": o.get("label", ""), "description": o.get("description", "")}
+                                       for o in q.get("options") or []]} for q in clean]})
+        ans_path = path[:-5] + ".answer.json"
+        ans, how = None, "timeout"
+        while time.time() < now + wait * 60:
+            if os.path.exists(ans_path):
+                try:
+                    ans = json.load(open(ans_path)); how = "user"; break
+                except Exception:
+                    pass  # half-written by someone not using rename: read again
+            time.sleep(1)
+        for x in (path, ans_path):
+            try: os.remove(x)
+            except FileNotFoundError: pass
+        if ans and ans.get("native"):
+            return 0  # the session's own dialog
+        answers = {}
+        for q in clean:
+            k = q.get("question", "")
+            v = (ans or {}).get("answers", {}).get(k) if how == "user" else None
+            if not v:
+                v = f"{recommended(q)} (auto-picked: no answer in {wait:g} min)"
+            answers[k] = v
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "allow",
+            "permissionDecisionReason": "answered from the claude-ask queue" if how == "user"
+                                        else f"no answer in {wait:g} min: recommended option auto-picked",
+            "updatedInput": {**ti, "answers": answers}}}))
+        return 0
+    except Exception as e:  # never break questions: the normal dialog
+        print(f"claude-ask: {e}", file=sys.stderr)
+        return 0
+
+
+def answer(qid, obj):
+    p = os.path.join(Q, qid + ".json")
+    if not os.path.exists(p):
+        sys.exit(f"claude-ask: no open question {qid}")
+    write_whole(p[:-5] + ".answer.json", obj)
+
+
+def ls(as_json):
+    qs = open_questions()
+    if as_json:
+        print(json.dumps({"now": time.time(), "questions": qs})); return
+    for a in qs:
+        left = max(0, int(a["deadline"] - time.time()))
+        print(f"{a['id']}  {a.get('name') or '?'}  {left // 60}:{left % 60:02d} left  {a['questions'][0]['question'][:80]}")
+
+
+def pick(qid):
+    qs = [a for a in open_questions() if not qid or a["id"] == qid]
+    if not qs:
+        sys.exit("claude-ask: no open question")
+    a = qs[0]
+    print(f"From {a.get('name') or '?'} ({a.get('cwd')}), {max(0, int(a['deadline'] - time.time())) // 60} min left")
+    out = {}
+    for q in a["questions"]:
+        print(f"\n{q['question']}" + ("  (several: 1,3)" if q["multiSelect"] else ""))
+        for i, o in enumerate(q["options"], 1):
+            print(f"  {i}) {o['label']}" + (f"  - {o['description']}" if o["description"] else ""))
+        r = input("number(s), own text, or n for the session's own dialog > ").strip()
+        if r.lower() == "n":
+            answer(a["id"], {"native": True}); print("-> the session's own dialog"); return
+        if re.fullmatch(r"[\d,\s]+", r) and r.strip(", "):
+            picks = [q["options"][int(x) - 1]["label"] for x in re.split(r"[,\s]+", r) if x]
+            out[q["question"]] = ", ".join(picks)
+        else:
+            out[q["question"]] = r or q["recommended"]
+    answer(a["id"], {"answers": out})
+    print("-> answered")
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    if a[0] == "hook":
+        return hook()
+    if a[0] == "ls":
+        return ls("--json" in a)
+    if a[0] == "answer" and len(a) == 3:
+        return answer(a[1], json.loads(a[2]))
+    if a[0] == "pick":
+        return pick(a[1] if len(a) > 1 else None)
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

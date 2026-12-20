@@ -12,4 +12,9 @@ Set-ItemProperty $k AutoAdminLogon '1'
 Set-ItemProperty $k DefaultUserName 'gcxrun'
 Set-ItemProperty $k DefaultDomainName '.'
 Set-ItemProperty $k DefaultPassword $pw
+# 3. Nothing over the desktop at sign-in: no Server Manager, no network-discovery sidebar (it covers the right of the
+#    screen; apps that check their window is visible fail)
+New-Item -Force HKLM:\System\CurrentControlSet\Control\Network\NewNetworkWindowOff | Out-Null
+if (-not (Test-Path HKLM:\SOFTWARE\Microsoft\ServerManager)) { New-Item HKLM:\SOFTWARE\Microsoft\ServerManager | Out-Null }
+Set-ItemProperty HKLM:\SOFTWARE\Microsoft\ServerManager DoNotOpenServerManagerAtLogon 1
 New-Item -ItemType Directory -Force C:\gcx | Out-Null

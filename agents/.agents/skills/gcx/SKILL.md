@@ -19,6 +19,7 @@ gcx run windows --src . --ttl 2h -- 'npm ci; if ($LASTEXITCODE) { exit 1 }; npm 
 - Profiles (`gcx profiles` prints live prices): `small` 4 vCPU, `linux` 16 vCPU/64 GB, `linux-32`, `big-ram` 16 vCPU/128 GB, `windows` 16 vCPU, `windows-32`. Linux has Node 24 (`mise exec node@20 -- …` for 20/22), Flutter, build-essential, clang, cmake. Windows has VS 2022 Build Tools (C++), CMake, Ninja, Node 24, Git.
 - `--src DIR` sends git-tracked and untracked (not ignored) files only: no `node_modules`, no `.git` history (a one-commit snapshot repo is made on Linux).
 - Long multi-step work: `gcx up PROFILE --ttl 3h --job NAME` prints a VM name, then `gcx push NAME DIR`, `gcx sh NAME 'cmd'` (repeatable), `gcx get NAME PATH`, and always `gcx rm NAME` at the end.
+- `--put FILE` uploads a big extra to the VM's home dir first. `gcx ssh NAME [CMD]` is plain ssh (Windows: cmd.exe, not the desktop session); `gcx reboot NAME` restarts a VM and waits for it. `GCX_EXACT=1` keeps one machine family (another region or a wait, never N2/C2D) for tests calibrated on one shape.
 - Spot VMs can be preempted (ssh drops, exit 255): rerun, or add `--std` (about 4x the price) for a job that must not be interrupted.
 
 Rules:
