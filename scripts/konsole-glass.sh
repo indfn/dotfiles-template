@@ -15,6 +15,8 @@ link() {  # link repo file $1 at the same path in the Herdr home; a real directo
 }
 cd "$REPO"
 for f in layouts/* themes/* backgrounds/* mods/kg-*; do link "$f"; done
-[ -d "$APP/mods/herdr-glass-bg" ] && link mods/herdr-glass-bg/main.js  # Konsole Glass's version of Herdr Glass's mod
+for m in herdr-glass-bg herdr-glass-spaces; do  # Konsole Glass's versions of Herdr Glass's mods
+  [ -d "$APP/mods/$m" ] && [ -e "$REPO/mods/$m/main.js" ] && link "mods/$m/main.js"
+done
 for m in "$APP"/mods/kg-*; do [ -e "$m" ] || rm "$m"; done  # mods since removed from the repo
 echo "Konsole Glass at $(git log -1 --format='%h %s' | cut -c1-70)"
