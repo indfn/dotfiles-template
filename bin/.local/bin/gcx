@@ -54,17 +54,18 @@ profile() {
     big-ram)    M=n2d-highmem-16   OS=linux   DISK=100 ;;
     windows)    M=n2d-standard-16  OS=windows DISK=200 ;;
     windows-32) M=n2d-standard-32  OS=windows DISK=200 ;;
+    windows-8g) M=n2d-highcpu-8    OS=windows DISK=200 ;;  # 8 vCPU / 8 GB: how a small 8 GB laptop copes
     *) die "unknown profile '$1' (see: gcx profiles)" ;;
   esac
 }
-PROFILES="small linux linux-32 big-ram windows windows-32"
+PROFILES="small linux linux-32 big-ram windows windows-32 windows-8g"
 
 # USD/hour in Singapore (Cloud Billing catalog, 2026-12; other Asian regions differ by up to ~1.5x for spot):
 # vCPU + GB RAM (N2D, or N2 / C2D when N2D quota is full),
 # spot or standard, Windows Server license per vCPU, pd-balanced per GB.
 price() { # machine os spot(1/0) disk_gb
   local cpus=${1##*-} gb_per
-  case $1 in *highmem*) gb_per=8 ;; *) gb_per=4 ;; esac
+  case $1 in *highmem*) gb_per=8 ;; *highcpu*) gb_per=1 ;; *) gb_per=4 ;; esac
   awk -v c="$cpus" -v g="$((cpus * gb_per))" -v w="$([ "$2" = windows ] && echo 1 || echo 0)" -v s="$3" -v d="$4" -v m="$1" 'BEGIN {
     cpu = s ? 0.00792 : 0.03393; ram = s ? 0.00106 : 0.00455
     if (m ~ /^c2d/) { cpu = s ? 0.02188 : 0.03647; ram = s ? 0.00293 : 0.00488 }
@@ -94,14 +95,15 @@ ttl_minutes() {
 }
 
 image_flags() {
-  if [ -z "${GCX_BASE:-}" ] && G compute images describe-from-family "gcx-$OS" --format='value(name)' >/dev/null 2>&1; then
+  if [ -n "${GCX_IMAGE:-}" ]; then echo "--image=$GCX_IMAGE --image-project=$PROJECT" # one image by name, e.g. a new bake under test
+  elif [ -z "${GCX_BASE:-}" ] && G compute images describe-from-family "gcx-$OS" --format='value(name)' >/dev/null 2>&1; then
     echo "--image-family=gcx-$OS --image-project=$PROJECT"
   elif [ "$OS" = linux ]; then
     log "no gcx-linux image yet: using plain Ubuntu (run: gcx image linux)"
     echo "--image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud"
   else
-    log "no gcx-windows image yet: using plain Windows Server 2022 (run: gcx image windows)"
-    echo "--image-family=windows-2022 --image-project=windows-cloud"
+    log "no gcx-windows image yet: using plain Windows Server (${GCX_WIN_BASE:-windows-2025}; run: gcx image windows)"
+    echo "--image-family=${GCX_WIN_BASE:-windows-2025} --image-project=windows-cloud"
   fi
 }
 
@@ -376,7 +378,7 @@ cmd_run() {
   out=${out:-$STATE/out/$name}; mkdir -p "$out"
   [ -z "$src" ] || cmd_push "$name" "$src"
   for f in "${puts[@]}"; do put "$name" "$f" "$(basename "$f")" || die "--put $f failed"; done
-  for ec in "${envcmds[@]}"; do ENVS+=("${ec%%=*}=$(bash -c "${ec#*=}")") || die "--env-cmd ${ec%%=*} failed"; done
+  local ev; for ec in "${envcmds[@]}"; do ev=$(bash -c "${ec#*=}") || die "--env-cmd ${ec%%=*} failed"; ENVS+=("${ec%%=*}=$ev"); done
   log "running on $name: $*"
   local rc=0
   remote "$name" "$*" 2>&1 | tee "$out/log" || rc=${PIPESTATUS[0]}
@@ -422,11 +424,12 @@ cmd_image() {
       sleep 10; t=$((t + 10)); [ $t -lt 900 ] || die "$name did not stop after sysprep"
     done
   fi
-  local img="gcx-$os-$(date +%Y%m%d-%H%M)"
+  # GCX_IMAGE_FAMILY: bake into another family (e.g. gcx-windows-next) to try it with GCX_IMAGE before jobs get it
+  local fam=${GCX_IMAGE_FAMILY:-gcx-$os} img="gcx-$os-$(date +%Y%m%d-%H%M)"
   G compute images create "$img" --source-disk "$name" --source-disk-zone "$ZONE" \
-    --family "gcx-$os" --storage-location "$REGION" --labels owner=$OWNER,gcx=1
-  log "image $img ready (family gcx-$os)"
-  G compute images list --filter="family=gcx-$os" --sort-by=~creationTimestamp --format='value(name)' |
+    --family "$fam" --storage-location "$REGION" --labels owner=$OWNER,gcx=1
+  log "image $img ready (family $fam)"
+  G compute images list --filter="family=$fam" --sort-by=~creationTimestamp --format='value(name)' |
     tail -n +3 | while read -r old; do G compute images delete "$old" >/dev/null && log "deleted old image $old"; done
 }
 

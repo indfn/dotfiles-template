@@ -29,8 +29,9 @@ gcx makes its own ssh key (`~/.ssh/gcx_ed25519`) the first time.
 | linux | n2d-standard-16 (16 vCPU, 64 GB) | Ubuntu 24.04 | 100 GB |
 | linux-32 | n2d-standard-32 (32 vCPU, 128 GB) | Ubuntu 24.04 | 150 GB |
 | big-ram | n2d-highmem-16 (16 vCPU, 128 GB) | Ubuntu 24.04 | 100 GB |
-| windows | n2d-standard-16 | Windows Server 2022 | 200 GB |
-| windows-32 | n2d-standard-32 | Windows Server 2022 | 200 GB |
+| windows | n2d-standard-16 | Windows Server 2025 | 200 GB |
+| windows-32 | n2d-standard-32 | Windows Server 2025 | 200 GB |
+| windows-8g | n2d-highcpu-8 | Windows Server 2025 | 200 GB |
 
 `gcx profiles` prints them with spot and standard prices (Singapore list prices, 2026-12, Windows licence
 included; edit `price()` in `gcx` for another region). Spot is the default; `--std` buys a VM that is not
@@ -39,7 +40,7 @@ preempted. To change machines, edit `profile()` in `gcx`.
 Warm images (`gcx image linux|windows`, families `gcx-linux` / `gcx-windows`, the two newest kept):
 - linux (`gcp/image-linux.sh`): build-essential, clang, cmake, ninja, GTK dev, Node 24/22/20 via mise, Flutter
   (version in `FLUTTER=`, precached).
-- windows (`gcp/image-windows.ps1`): VS 2022 Build Tools with the C++ workload, CMake, Ninja, Node 24, Git, gh;
+- windows (`gcp/image-windows.ps1`): VS 2026 Build Tools with the C++ workload, CMake, Ninja, Node 24, Git, gh;
   Defender off, long paths on.
 
 Edit the scripts for your toolchains and rebake when a pin changes. Without an image, gcx uses the plain OS

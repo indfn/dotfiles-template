@@ -81,7 +81,6 @@
   },
   "enabledPlugins": {
     "context-mode@context-mode": true,
-    "matematic-humanizer@anthropic-plugin-directory": true,
     "watermarks-remover@watermarks-remover": true
   },
   "extraKnownMarketplaces": {

@@ -98,7 +98,6 @@ enables:
 claude plugin marketplace add mksglu/context-mode
 claude plugin marketplace add guillaumemeyer/watermarks-remover
 claude plugin install context-mode@context-mode
-claude plugin install matematic-humanizer@anthropic-plugin-directory
 claude plugin install watermarks-remover@watermarks-remover
 ```
 
@@ -178,7 +177,6 @@ connecting Windows boxes:
 The `principle-*`, `poteto-mode` and related skills are Lauren Tan's pstack (MIT,
 `agents/.agents/skills/PSTACK-LICENSE`), vendored and adapted by `scripts/sync-pstack.sh`.
 
-`design-taste-frontend`, `high-end-visual-design`, `minimalist-ui` and `redesign-existing-projects` come from
-Leonxlnx's [taste-skill](https://github.com/Leonxlnx/taste-skill) and
-[taste-skill-classics](https://github.com/Leonxlnx/taste-skill-classics) (MIT,
+`design-taste-frontend` (runs only when you type its name) comes from Leonxlnx's
+[taste-skill](https://github.com/Leonxlnx/taste-skill) (MIT,
 `agents/.agents/skills/TASTE-SKILL-LICENSE`).

@@ -5,7 +5,9 @@
 googet -noconfirm=true install google-compute-engine-ssh
 $chars = [char[]]'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 $pw = -join (1..24 | ForEach-Object { $chars | Get-Random }) + '#7a'
-net user gcxrun $pw /add /y /passwordchg:no | Out-Null
+# An image baked on a gcx VM already holds gcxrun (with that VM's password): set this VM's password on it then.
+net user gcxrun $pw /add /y /passwordchg:no 2>&1 | Out-Null
+if ($LASTEXITCODE) { net user gcxrun $pw /active:yes | Out-Null }
 net localgroup Administrators gcxrun /add | Out-Null
 $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 Set-ItemProperty $k AutoAdminLogon '1'

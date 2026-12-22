@@ -54,6 +54,8 @@ left_plain=" xxxxxxxxxx ${ctx_txt}  5h ${h5_txt}  7d ${d7_txt} "
 
 # active model, as plain text beside the box
 model=$(j '.model.display_name'); [ -z "$model" ] && model=$(j '.model.id')
+effort=$(j '.effort.level // empty')   # absent on models without effort levels
+[ -n "$model" ] && [ -n "$effort" ] && model+=" · ${effort}"
 if [ -n "$model" ]; then
   left+=" ${MAG}${model}${RST}"; left_plain+=" ${model}"
 fi

@@ -1,5 +1,5 @@
-# Warm image for gcx windows profiles (run as admin by `gcx image windows` on plain Windows Server 2022).
-# A native/Electron toolchain: VS 2022 Build Tools with the C++ workload, CMake,
+# Warm image for gcx windows profiles (run as admin by `gcx image windows` on plain Windows Server 2025).
+# A native/Electron toolchain: VS 2026 Build Tools with the C++ workload, CMake,
 # Ninja, Node 24, Git, gh. Toolchains only: no repos, no credentials.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -18,8 +18,8 @@ Run msiexec.exe "/i $(Get "https://nodejs.org/dist/$v/node-$v-x64.msi" node.msi)
 'CMake'; Run msiexec.exe "/i $(Get (Latest 'Kitware/CMake' 'windows-x86_64\.msi$') cmake.msi) /qn ADD_CMAKE_TO_PATH=System"
 'Ninja'; Expand-Archive (Get (Latest 'ninja-build/ninja' '^ninja-win\.zip$') ninja.zip) 'C:\tools' -Force
 'gh'; Run msiexec.exe "/i $(Get (Latest 'cli/cli' 'windows_amd64\.msi$') gh.msi) /qn"
-'VS 2022 Build Tools (C++), ~20 min'
-Run (Get 'https://aka.ms/vs/17/release/vs_buildtools.exe' vs.exe) '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+'VS 2026 Build Tools (C++), ~20 min'
+Run (Get 'https://aka.ms/vs/18/stable/vs_buildtools.exe' vs.exe) '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
 
 $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if ($path -notlike '*C:\tools*') { [Environment]::SetEnvironmentVariable('Path', "$path;C:\tools", 'Machine') }
